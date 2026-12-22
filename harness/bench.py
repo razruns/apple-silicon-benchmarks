@@ -30,6 +30,27 @@ Example
       --server-flags "--offline --kv-format int8 ..." \
       --serve-log /path/to/serve.log --out results/2026-12/result.json
 
+Non-Splash runtimes (harness v1.1.0)
+-----------------------------------
+  python3 harness/bench.py --base-url http://127.0.0.1:18010 --runtime mlx-lm \
+      --runtime-version 0.32.3 --model-dir /path/to/model --model-name <name> \
+      --quant "<quant>" --serve-pid <server pid> --out <Bench>/runs/<result>.json
+
+Any --runtime other than "splash" (for example mlx-lm or omlx), or --compat generic,
+switches on compatibility mode for generic OpenAI-compatible servers:
+  * cache_salt is not sent (uncached runs still use a unique nonce line)
+  * if /v1/chat/completions/count_tokens is missing, prompts are sized with
+    usage.prompt_tokens from 1-token probe requests
+  * if the server sends no timings, prefill tok/s = prompt tokens / client TTFT and
+    decode tok/s = (output tokens - 1) / (last token - first token), both measured
+    client-side on the same Mac and labelled in prefill_source / decode_source
+  * if the server rejects ignore_eos, stream_options or chat_template_kwargs, the
+    rejected field is dropped and the request retried
+  * if the server has no Splash /status memory endpoint, peak memory falls back to
+    the RSS of --serve-pid and its children
+  * --api-key or --api-key-env NAME sends "Authorization: Bearer <key>"
+Splash runs keep the v1.0.0 behaviour and request bodies unchanged.
+
 Local paths passed on the command line are only used to hash files; they are
 never written to the result. The result is scrubbed of hostnames, user names
 and home-directory paths before it is saved.
@@ -56,7 +77,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "prompts"))
 import generator  # noqa: E402
 
-HARNESS_VERSION = "v1.0.0"
+HARNESS_VERSION = "v1.1.0"
 SCHEMA_VERSION = "apple-silicon-benchmarks/result-1.0"
 
 CONTEXT_PLAN = [("2k", 2048, 3), ("8k", 8192, 3), ("32k", 32768, 3), ("64k", 65536, 2), ("128k", 131072, 1)]
@@ -122,30 +143,78 @@ class Scrubber:
 
 # --------------------------------------------------------------------------- client
 class Client:
-    def __init__(self, base_url, model):
+    def __init__(self, base_url, model, compat="splash", api_key=None, use_cache_salt=None):
         self.base = base_url.rstrip("/")
         self.model = model
+        self.compat = compat  # "splash" or "generic"
+        self.api_key = api_key or None
+        self.use_cache_salt = (compat == "splash") if use_cache_salt is None else use_cache_salt
+        self.count_method = None  # "count_tokens endpoint" or "usage probe (max_tokens=1)"
+        self.dropped_fields = set()  # optional request fields the server rejected
+        self.saw_timings = False
+        self.saw_draft = False
+
+    def headers(self, extra=None):
+        h = dict(extra or {})
+        if self.api_key:
+            h["Authorization"] = "Bearer " + self.api_key
+        return h
 
     def post(self, path, body, timeout=1800):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=self.headers({"Content-Type": "application/json"}), method="POST")
         return urllib.request.urlopen(req, timeout=timeout)
 
     def get(self, path, timeout=10):
-        return urllib.request.urlopen(self.base + path, timeout=timeout)
+        req = urllib.request.Request(self.base + path, headers=self.headers(), method="GET")
+        return urllib.request.urlopen(req, timeout=timeout)
 
     def get_json(self, path, timeout=10):
         with self.get(path, timeout) as r:
             return json.loads(r.read())
 
     def count_tokens(self, messages):
-        with self.post("/v1/chat/completions/count_tokens", {"model": self.model, "messages": messages},
-                       timeout=300) as r:
-            d = json.loads(r.read())
-        for k in ("input_tokens", "total_tokens", "prompt_tokens", "count", "tokens"):
-            if isinstance(d.get(k), int):
-                return d[k]
-        raise RuntimeError("unexpected count_tokens reply: %r" % d)
+        if self.count_method != "usage probe (max_tokens=1)":
+            try:
+                with self.post("/v1/chat/completions/count_tokens", {"model": self.model, "messages": messages},
+                               timeout=300) as r:
+                    d = json.loads(r.read())
+                for k in ("input_tokens", "total_tokens", "prompt_tokens", "count", "tokens"):
+                    if isinstance(d.get(k), int):
+                        self.count_method = "count_tokens endpoint"
+                        return d[k]
+                raise RuntimeError("unexpected count_tokens reply: %r" % d)
+            except urllib.error.HTTPError as e:
+                if self.compat == "splash" or e.code not in (400, 404, 405, 422, 500, 501):
+                    raise
+                self.count_method = "usage probe (max_tokens=1)"
+        return self.probe_prompt_tokens(messages)
+
+    def probe_prompt_tokens(self, messages):
+        """Count prompt tokens with a 1-token completion and read usage.prompt_tokens."""
+        body = {"model": self.model, "messages": messages, "max_tokens": 1, "temperature": 0, "stream": False}
+        if "chat_template_kwargs" not in self.dropped_fields:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        for _ in range(3):
+            try:
+                with self.post("/v1/chat/completions", body, timeout=1800) as r:
+                    d = json.loads(r.read())
+                n = (d.get("usage") or {}).get("prompt_tokens")
+                if isinstance(n, int):
+                    return n
+                raise RuntimeError("usage.prompt_tokens missing from probe reply")
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")
+                except Exception:
+                    pass
+                if "chat_template_kwargs" in body and "chat_template_kwargs" in detail:
+                    body.pop("chat_template_kwargs", None)
+                    self.dropped_fields.add("chat_template_kwargs")
+                    continue
+                raise RuntimeError("token probe failed: HTTP %s: %s" % (e.code, detail[:300]))
+        raise RuntimeError("token probe failed")
 
     def stream(self, messages, max_tokens, cache_salt, ignore_eos=True, temperature=0):
         """Stream a chat completion. Never raises for server/HTTP errors: returns status."""
@@ -160,8 +229,9 @@ class Client:
         }
         if ignore_eos:
             body["ignore_eos"] = True
-        if cache_salt is not None:
+        if cache_salt is not None and self.use_cache_salt:
             body["cache_salt"] = cache_salt
+        n_chunks = 0
         t0 = time.perf_counter()
         epoch0 = time.time()
         first = None
@@ -170,32 +240,59 @@ class Client:
         finish = None
         err = None
         try:
-            with self.post("/v1/chat/completions", body) as r:
-                for raw in r:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if payload == "[DONE]":
+            resp = None
+            for _attempt in range(5):
+                send = dict(body)
+                for f in self.dropped_fields:
+                    send.pop(f, None)
+                try:
+                    resp = self.post("/v1/chat/completions", send)
+                    break
+                except urllib.error.HTTPError as e:
+                    if self.compat == "splash" or e.code not in (400, 404, 422, 500):
+                        raise
+                    try:
+                        detail = e.read().decode("utf-8", "replace")
+                    except Exception:
+                        detail = ""
+                    dropped = False
+                    for f in ("ignore_eos", "stream_options", "chat_template_kwargs", "cache_salt"):
+                        if f in send and f in detail:
+                            self.dropped_fields.add(f)
+                            dropped = True
+                    if not dropped:
+                        err = "HTTP %s: %s" % (e.code, detail[:600])
                         break
-                    d = json.loads(payload)
-                    if d.get("error"):
-                        err = json.dumps(d["error"])[:600]
-                    for ch in d.get("choices") or []:
-                        delta = ch.get("delta") or {}
-                        piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
-                        if piece:
-                            if first is None:
-                                first = time.perf_counter()
-                            text.append(piece)
-                        if ch.get("finish_reason"):
-                            finish = ch["finish_reason"]
-                    if d.get("usage"):
-                        usage = d["usage"]
-                    if d.get("timings"):
-                        timings = d["timings"]
-                    if d.get("metrics"):
-                        metrics = d["metrics"]
+            if resp is None and err is None:
+                err = "server kept rejecting optional request fields"
+            if resp is not None:
+                with resp as r:
+                    for raw in r:
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        d = json.loads(payload)
+                        if d.get("error"):
+                            err = json.dumps(d["error"])[:600]
+                        for ch in d.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                            if piece:
+                                if first is None:
+                                    first = time.perf_counter()
+                                text.append(piece)
+                                n_chunks += 1
+                            if ch.get("finish_reason"):
+                                finish = ch["finish_reason"]
+                        if d.get("usage"):
+                            usage = d["usage"]
+                        if d.get("timings"):
+                            timings = d["timings"]
+                        if d.get("metrics"):
+                            metrics = d["metrics"]
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode("utf-8", "replace")[:600]
@@ -226,6 +323,7 @@ class Client:
             res["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
             res["reasoning_tokens"] = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
         if timings:
+            self.saw_timings = True
             res["server_ttft_ms"] = r2(timings.get("prompt_ms"))
             res["prefill_tok_s"] = r2(timings.get("prompt_per_second"), 1)
             res["decode_tok_s"] = r2(timings.get("predicted_per_second"))
@@ -248,17 +346,47 @@ class Client:
             if cache.get("status") is not None:
                 res["cache_status"] = cache.get("status")
         if res.get("draft_n"):
+            self.saw_draft = True
             res["draft_acceptance_rate"] = r2((res.get("draft_n_accepted") or 0) / res["draft_n"], 4)
             if res.get("draft_cycles"):
                 res["accepted_draft_tokens_per_cycle"] = r2((res.get("draft_n_accepted") or 0) / res["draft_cycles"], 3)
                 if res.get("completion_tokens"):
                     res["output_tokens_per_cycle"] = r2(res["completion_tokens"] / res["draft_cycles"], 3)
+        if res.get("completion_tokens") is None and n_chunks:
+            res["completion_tokens"] = n_chunks
+            res["completion_tokens_source"] = "streamed chunks (server sent no usage)"
         if res.get("client_ttft_ms") and res.get("prompt_tokens"):
             uncached = res["prompt_tokens"] - (res.get("cached_tokens") or 0)
             res["client_prefill_tok_s"] = r2(uncached / (res["client_ttft_ms"] / 1000.0), 1)
+        if (self.compat != "splash" or not timings) and first and res.get("completion_tokens") and t1 > first:
+            res["client_decode_tok_s"] = r2((res["completion_tokens"] - 1) / (t1 - first))
+        if not timings:
+            if res.get("client_prefill_tok_s") is not None:
+                res["prefill_tok_s"] = res["client_prefill_tok_s"]
+                res["prefill_source"] = "client: prompt tokens / client TTFT"
+            if res.get("client_decode_tok_s") is not None:
+                res["decode_tok_s"] = res["client_decode_tok_s"]
+                res["decode_source"] = "client: (output tokens - 1) / (last token - first token)"
+        elif self.compat != "splash":
+            res["prefill_source"] = "server timings"
+            res["decode_source"] = "server timings"
         if res.get("prompt_tokens"):
             res["cache_hit_pct"] = r2(100.0 * (res.get("cached_tokens") or 0) / res["prompt_tokens"], 2)
         return res
+
+
+def fill_prompt_tokens(r, counted):
+    """Use the sizing count when the server reports no usage.prompt_tokens."""
+    if r.get("prompt_tokens") is None and isinstance(counted, int):
+        r["prompt_tokens"] = counted
+        r["prompt_tokens_source"] = "prompt sizing count (server sent no usage)"
+        if r.get("client_ttft_ms"):
+            r["client_prefill_tok_s"] = r2(counted / (r["client_ttft_ms"] / 1000.0), 1)
+            if r.get("prefill_source", "").startswith("client") or r.get("prefill_tok_s") is None:
+                if "server_ttft_ms" not in r:
+                    r["prefill_tok_s"] = r["client_prefill_tok_s"]
+                    r["prefill_source"] = "client: prompt tokens / client TTFT"
+    return r
 
 
 def strip_private(res):
@@ -308,6 +436,8 @@ class MemSampler(threading.Thread):
         self.root_pid = root_pid
         self.interval = interval
         self.samples = []
+        self.status_ok = None
+        self.rss_fallback = False  # generic mode: use process RSS when /status is missing
         self._stop_evt = threading.Event()
 
     def tree_pids(self):
@@ -344,9 +474,16 @@ class MemSampler(threading.Thread):
             s["server_current_bytes"] = ma.get("current_bytes")
             s["server_peak_bytes"] = ma.get("peak_bytes")
             s["server_memory_pressure"] = st.get("memory_pressure")
+            self.status_ok = True
         except Exception as e:
             s["status_error"] = str(e)[:200]
+            if self.status_ok is None:
+                self.status_ok = False
         s["rss_bytes"] = self.rss()
+        if self.rss_fallback and self.status_ok is False and s["rss_bytes"]:
+            # no Splash /status endpoint: use the server process tree RSS instead
+            s["server_current_bytes"] = sum(s["rss_bytes"].values())
+            s["memory_source"] = "rss of --serve-pid and children"
         return s
 
     def run(self):
@@ -412,6 +549,12 @@ def env_capture(a, label):
         return json.loads(out)
     except Exception as e:
         return {"label": label, "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def fill_runtime_version(env, version):
+    if version and isinstance(env, dict) and not env.get("runtime_version"):
+        env["runtime_version"] = version
+    return env
 
 
 def vm_delta(before, after):
@@ -508,10 +651,26 @@ def main():
     ap.add_argument("--skip-smoke", action="store_true")
     ap.add_argument("--redact", default="", help="extra comma-separated words to scrub from the result")
     ap.add_argument("--notes", default="")
+    ap.add_argument("--compat", choices=["auto", "splash", "generic"], default="auto",
+                    help="auto (default): splash when --runtime is splash, generic otherwise")
+    ap.add_argument("--cache-salt", choices=["auto", "on", "off"], default="auto",
+                    help="send cache_salt (auto: only in splash mode)")
+    ap.add_argument("--api-key", default=None, help="sent as Authorization: Bearer <key>; never written to the result")
+    ap.add_argument("--api-key-env", default=None, help="name of an environment variable holding the API key")
+    ap.add_argument("--runtime-version", default=None,
+                    help="runtime version to record when --runtime-bin cannot report it (e.g. mlx-lm 0.32.3)")
     a = ap.parse_args()
 
+    compat = a.compat
+    if compat == "auto":
+        compat = "splash" if a.runtime.strip().lower() == "splash" else "generic"
+    use_salt = None if a.cache_salt == "auto" else (a.cache_salt == "on")
+    api_key = a.api_key or (os.environ.get(a.api_key_env) if a.api_key_env else None)
+    if a.api_key_env and not api_key:
+        print("warning: %s is not set; sending no API key" % a.api_key_env, file=sys.stderr)
+
     scrub = Scrubber([x for x in a.redact.split(",") if x.strip()])
-    client = Client(a.base_url, a.model or "")
+    client = Client(a.base_url, a.model or "", compat=compat, api_key=api_key, use_cache_salt=use_salt)
     if not a.model:
         try:
             models = client.get_json("/v1/models")
@@ -523,11 +682,12 @@ def main():
     run_id = uuid.uuid4().hex[:8]
     log_offset = os.path.getsize(a.serve_log) if a.serve_log and os.path.exists(a.serve_log) else 0
 
-    env_before = env_capture(a, "before")
+    env_before = fill_runtime_version(env_capture(a, "before"), a.runtime_version)
     started = now_iso()
     t_run0 = time.time()
 
     sampler = MemSampler(client, a.serve_pid)
+    sampler.rss_fallback = compat != "splash"
     sampler.start()
     time.sleep(1.0)
     baseline = add_gb(sampler.snapshot())
@@ -562,6 +722,10 @@ def main():
         "smoke_tests": {},
         "errors": [],
     }
+    if not client.use_cache_salt:
+        rs = results["meta"]["request_settings"]
+        rs["fresh_nonce_and_cache_salt_per_uncached_run"] = False
+        rs["fresh_nonce_per_uncached_run"] = True
 
     def log(msg):
         print(msg, flush=True)
@@ -592,8 +756,11 @@ def main():
                 break
             salt = "cold-%s" % nonce
             r = client.stream(msgs, a.output_tokens, salt)
-            r.update({"run": i + 1, "nonce": nonce, "cache_salt": salt, "counted_prompt_tokens": counted,
+            fill_prompt_tokens(r, counted)
+            r.update({"run": i + 1, "nonce": nonce, "counted_prompt_tokens": counted,
                       "prompt_lines": nlines, "prompt_sha1": generator.sha1_12(msgs[0]["content"])})
+            if client.use_cache_salt:
+                r["cache_salt"] = salt
             if r["status"] == "ok" and r.get("cached_tokens"):
                 r["WARNING"] = "prefix cache reuse on an uncached run"
             log("[%s] run %d: status=%s prompt=%s cached=%s ttft=%s ms prefill=%s tok/s decode=%s tok/s out=%s%s" % (
@@ -656,7 +823,7 @@ def main():
         msgs, _ = stored[name]
         salt = "follow-%s-%s-%s" % (name, run_id, uuid.uuid4().hex[:6])
         first = client.stream(msgs, a.output_tokens, salt)
-        reply = first.pop("output_text")
+        reply = first.pop("output_text", "") or ""
         follow_msgs = list(msgs) + [
             {"role": "assistant", "content": reply},
             {"role": "user", "content": generator.FOLLOWUP_INSTRUCTION},
@@ -664,8 +831,11 @@ def main():
         fu = client.stream(follow_msgs, 128, salt)
         fu.pop("output_text", None)
         results["cached_followups"][name] = {
-            "status": fu["status"], "cache_salt": salt, "cache_location": "RAM (server disk cache disabled)",
+            "status": fu["status"], "cache_location": "RAM prefix cache",
             "first_turn": strip_private(first), "follow_up": strip_private(fu)}
+        if client.use_cache_salt:
+            results["cached_followups"][name]["cache_salt"] = salt
+            results["cached_followups"][name]["cache_location"] = "RAM (server disk cache disabled)"
         log("[follow %s] first: prompt=%s cached=%s | follow-up: prompt=%s cached=%s (%.1f%%) ttft=%s ms decode=%s" % (
             name, first.get("prompt_tokens"), first.get("cached_tokens"), fu.get("prompt_tokens"),
             fu.get("cached_tokens"), fu.get("cache_hit_pct") or 0.0, fu.get("client_ttft_ms"), fu.get("decode_tok_s")))
@@ -685,7 +855,8 @@ def main():
             barrier.wait()
             r = client.stream(msgs, a.output_tokens, salt)
             r["nonce"] = nonce
-            r["cache_salt"] = salt
+            if client.use_cache_salt:
+                r["cache_salt"] = salt
             r.pop("output_text", None)
             return r
 
@@ -795,7 +966,7 @@ def main():
     results["memory"]["end"] = end_snap
     results["memory"]["whole_run"] = add_gb(sampler.window())
     results["memory"]["rss_pids_note"] = "RSS of the benchmark server process and its children only"
-    env_after = env_capture(a, "after")
+    env_after = fill_runtime_version(env_capture(a, "after"), a.runtime_version)
     results["environment"]["after"] = env_after
     results["environment"]["vm_stat_delta"] = vm_delta(env_before, env_after)
 
@@ -866,6 +1037,36 @@ def main():
     vd = results["environment"]["vm_stat_delta"]
     if vd.get("swapouts", 0) > 0:
         caveats.append("swapouts increased by %d pages during the run" % vd["swapouts"])
+    results["caveats"] = caveats
+
+    compat_info = {
+        "mode": compat,
+        "cache_salt_sent": client.use_cache_salt,
+        "prompt_token_counting": client.count_method,
+        "server_timings_seen": client.saw_timings,
+        "draft_telemetry_seen": client.saw_draft,
+        "status_memory_endpoint": sampler.status_ok,
+        "rejected_request_fields": sorted(client.dropped_fields),
+        "api_key_sent": bool(api_key),
+    }
+    if compat != "splash":
+        results["compatibility"] = compat_info
+        if not client.saw_timings:
+            caveats.append("server sent no timings: prefill tok/s = prompt tokens / client TTFT, decode tok/s = "
+                           "(output tokens - 1) / (last token - first token), measured client-side")
+        if not client.saw_draft:
+            caveats.append("no speculative-decoding draft telemetry reported by this runtime")
+        if client.count_method == "usage probe (max_tokens=1)":
+            caveats.append("prompt tokens counted with usage.prompt_tokens from 1-token probe requests "
+                           "(no /v1/chat/completions/count_tokens endpoint)")
+        if sampler.status_ok is False:
+            caveats.append("no server /status memory endpoint: peak memory is the RSS of the server process "
+                           "and its children" if a.serve_pid else
+                           "no server /status memory endpoint and no --serve-pid: server peak memory not recorded")
+        if client.dropped_fields:
+            caveats.append("server rejected request fields, dropped: %s" % ", ".join(sorted(client.dropped_fields)))
+        results["memory"]["source"] = ("server /status memory_actual" if sampler.status_ok else
+                                       "rss of --serve-pid and children" if a.serve_pid else "not recorded")
     results["caveats"] = caveats
 
     results["meta"]["finished_local"] = now_iso()

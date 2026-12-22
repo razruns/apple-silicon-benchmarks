@@ -2,6 +2,23 @@
 
 All notable changes to the harness, prompt suites, and published results are recorded here.
 
+## v1.1.0 - 2026-12-22
+
+### Added
+
+- Non-Splash support in `harness/bench.py`: `mlx-lm` (`mlx_lm.server`), oMLX and other OpenAI-compatible servers. Any `--runtime` other than `splash`, or `--compat generic`, turns on compatibility mode.
+- Prompt sizing from `usage.prompt_tokens` of 1-token probe requests when the server has no `/v1/chat/completions/count_tokens` endpoint.
+- Client-side prefill and decode tok/s from the streamed response when the server sends no `timings`, labelled in `prefill_source` and `decode_source`.
+- Peak memory from the RSS of `--serve-pid` and its children when the server has no Splash `/status` memory endpoint.
+- `--api-key` and `--api-key-env` for servers that require an `Authorization: Bearer` header (the key is never written to the result), `--runtime-version` to record a runtime version, and `--compat` and `--cache-salt` overrides.
+- A `compatibility` block in non-Splash results, plus caveats for missing server timings, missing draft telemetry, probe-based token counting, RSS memory and rejected request fields.
+- Optional request fields (`ignore_eos`, `stream_options`, `chat_template_kwargs`, `cache_salt`) are dropped and retried when a non-Splash server rejects them.
+
+### Changed
+
+- `cache_salt` is only sent in Splash mode.
+- Splash runs keep the v1.0.0 request bodies and result fields unchanged. The result schema stays `apple-silicon-benchmarks/result-1.0`.
+
 ## v1.0.0 - 2026-12-21
 
 ### Added
