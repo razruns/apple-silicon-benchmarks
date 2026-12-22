@@ -1,0 +1,61 @@
+{
+  "smoke_suite_version": "v1",
+  "scoring": {
+    "Pass": "Output satisfies the strict requirement exactly.",
+    "Degraded": "The right content is present but the strict format requirement is violated (extra prose, code fences, wrong casing).",
+    "Broken": "Wrong, missing, or unparseable answer, looping output, or request error."
+  },
+  "tests": [
+    {
+      "id": "json_tool_call",
+      "description": "Strict raw JSON tool-call object matching a given schema, with no extra prose.",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a tool-calling assistant. Reply with raw JSON only."
+        },
+        {
+          "role": "user",
+          "content": "Call the tool get_weather for the city Phoenix using units fahrenheit.\n\nRespond with ONLY a raw JSON object and no other text, no markdown and no code fences, matching exactly this schema:\n{\"tool\": \"<tool name>\", \"arguments\": {\"city\": \"<city>\", \"units\": \"<units>\"}}\n\nThe expected values are tool get_weather, city Phoenix, units fahrenheit."
+        }
+      ],
+      "max_tokens": 128,
+      "temperature": 0,
+      "enable_thinking": false,
+      "expected": {
+        "tool": "get_weather",
+        "arguments": {
+          "city": "Phoenix",
+          "units": "fahrenheit"
+        }
+      }
+    },
+    {
+      "id": "needle_64k",
+      "description": "Needle-in-a-haystack retrieval: a deterministic code token embedded at ~50% depth of a ~64K-token prompt; the model must return ONLY that token.",
+      "target_prompt_tokens": 65536,
+      "depth": 0.5,
+      "needle_seed": "needle-v1",
+      "max_tokens": 64,
+      "temperature": 0,
+      "enable_thinking": false
+    },
+    {
+      "id": "multifile_diff",
+      "description": "Small unified diff touching two files (app.py and utils.py).",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Two files in a small project:\n\nFile app.py:\n```python\nfrom utils import greet\n\n\ndef main():\n    print(greet(\"world\"))\n\n\nif __name__ == \"__main__\":\n    main()\n```\n\nFile utils.py:\n```python\ndef greet(name):\n    return \"Hello, \" + name\n```\n\nMake two changes:\n1. In utils.py, rename the function greet to welcome.\n2. In app.py, update the import and the call to use welcome.\n\nReply with ONLY a unified diff (git diff format) that applies both changes to both files. Use --- and +++ file headers for app.py and utils.py and @@ hunk headers. No explanation."
+        }
+      ],
+      "max_tokens": 512,
+      "temperature": 0,
+      "enable_thinking": false,
+      "expected_files": [
+        "app.py",
+        "utils.py"
+      ]
+    }
+  ]
+}

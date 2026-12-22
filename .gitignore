@@ -1,0 +1,12 @@
+# charts are generated output
+charts/
+preview-*.png
+
+# python
+__pycache__/
+*.pyc
+
+# logs and scratch
+*.log
+*.tgz
+.DS_Store
