@@ -269,6 +269,7 @@ h1 .sep { color: rgba(255,255,255,0.45); font-weight: 400; margin: 0 4px; }
         letter-spacing: -0.01em; white-space: nowrap; }
 .pill.good { color: #30D158; background: rgba(48,209,88,0.14); border: 1px solid rgba(48,209,88,0.32); }
 .pill.bad { color: #FF453A; background: rgba(255,69,58,0.14); border: 1px solid rgba(255,69,58,0.32); }
+.pill.flat { color: rgba(255,255,255,0.55); background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); }
 
 footer { margin-top: 20px; display: flex; justify-content: space-between; align-items: center; font-size: 17px; color: rgba(255,255,255,0.42); white-space: nowrap; }
 footer .r { color: rgba(255,255,255,0.36); }
@@ -362,11 +363,13 @@ def chart(title, unit, series, mode, labels=None):
                        % (tops.get("mag", 0) / 100.0, fmt_bar(va, unit)))
             if vb and va is not None:
                 p = (va - vb) / vb * 100.0
-                if abs(p) >= 1.5:
+                if abs(p) < 1.0:
+                    cls = "flat"
+                else:
                     cls = "good" if p > 0 else "bad"
-                    txt = ("+" if p > 0 else "&minus;") + "%.1f%%" % abs(p)
-                    extras += ("<div class='pill %s' style='bottom: calc(36px + (100%% - 50px) * %.4f + 46px)'>%s</div>"
-                               % (cls, max(tops.values() or [0]) / 100.0, txt))
+                txt = "0.0%" if abs(p) < 0.05 else (("+" if p > 0 else "&minus;") + "%.1f%%" % abs(p))
+                extras += ("<div class='pill %s' style='bottom: calc(36px + (100%% - 50px) * %.4f + 46px)'>%s</div>"
+                           % (cls, max(tops.values() or [0]) / 100.0, txt))
         groups.append("<div class='group'><div class='bars'>%s</div>%s<div class='xlab'>%s</div></div>"
                       % ("".join(bars), extras, s.upper()))
     legend = ""
@@ -427,8 +430,11 @@ def page_diff(before, after):
     dcb, dca = ctx_values(before, "decode_tok_s"), ctx_values(after, "decode_tok_s")
     peak_pfa, pf_size = peaks(pfa)
     peak_dca, dc_size = peaks(dca)
-    peak_pfb, _ = peaks(pfb)
-    peak_dcb, _ = peaks(dcb)
+    peak_pfb, pf_size_b = peaks(pfb)
+    peak_dcb, dc_size_b = peaks(dcb)
+    lb_short = lb.split()[-1] if " " in lb else lb
+    pf_note = ("%s uncached" % pf_size) if pf_size == pf_size_b else ("%s (vs %s peak)" % (pf_size, lb_short))
+    dc_note = ("%s context" % dc_size) if dc_size == dc_size_b else ("%s (vs %s peak)" % (dc_size, lb_short))
     fub, fua = followup(before, "64k"), followup(after, "64k")
     ttft_label = "64K cached TTFT" if (fua or fub) else "32K cached TTFT"
     if not (fua or fub):
@@ -449,7 +455,7 @@ def page_diff(before, after):
         HEAD_OPEN, BLOOMS, "<div class='stage'>",
         "<header><div><h1>%s</h1><div class='sub'><span>%s</span><span class='mode-tag'>RELEASE DIFF</span></div></div>%s</header>"
         % (title_for(after), subtitle, badge()),
-        kpi_strip(peak_pfa, "%s uncached" % pf_size, peak_dca, "%s context" % dc_size,
+        kpi_strip(peak_pfa, pf_note, peak_dca, dc_note,
                   fua.get("client_ttft_ms"), ttft_label, ma, deltas),
         "<div class='charts'>%s%s</div>" % (
             chart("Uncached Prefill", "prefill", [("slate", pfb), ("mag", pfa)], "diff", [lb, la]),
