@@ -93,6 +93,20 @@ def fmt1(v):
     return "-" if v is None else "{:,.1f}".format(v)
 
 
+def round_int(v):
+    """Nearest whole number, halves rounded away from zero (chart display only)."""
+    import math
+    return int(math.floor(abs(v) + 0.5)) * (-1 if v < 0 else 1)
+
+
+def pct_txt(p):
+    """Whole-number percentage for chart pills and KPI cards; raw JSON and markdown keep exact decimals."""
+    r = round_int(p)
+    if r == 0:
+        return "0%"
+    return ("+" if r > 0 else "&minus;") + "%d%%" % abs(r)
+
+
 def nice_top(vmax):
     """Round axis top up to a pleasant step."""
     if not vmax:
@@ -316,10 +330,7 @@ def delta_pill(vb, va, lower_better=False):
     else:
         good = (p < 0) if lower_better else (p > 0)
         cls = "good" if good else "bad"
-    if abs(p) < 0.05:
-        txt = "0.0%"
-    else:
-        txt = ("+" if p > 0 else "&minus;") + "%.1f%%" % abs(p)
+    txt = pct_txt(p)
     return "<span class='dpill %s'>%s</span>" % (cls, txt)
 
 
@@ -333,7 +344,8 @@ def kpi(label, value, unit="", note="", hero=False, decode=False, delta=""):
 def fmt_bar(v, unit):
     if v is None:
         return "n/a"
-    return fmt_int(v) if unit == "prefill" else fmt1(v)
+    # Whole-number bar labels for every unit (locked Dec 23, 2026).
+    return fmt_int(v)
 
 
 def chart(title, unit, series, mode, labels=None):
@@ -367,7 +379,7 @@ def chart(title, unit, series, mode, labels=None):
                     cls = "flat"
                 else:
                     cls = "good" if p > 0 else "bad"
-                txt = "0.0%" if abs(p) < 0.05 else (("+" if p > 0 else "&minus;") + "%.1f%%" % abs(p))
+                txt = pct_txt(p)
                 extras += ("<div class='pill %s' style='bottom: calc(36px + (100%% - 50px) * %.4f + 46px)'>%s</div>"
                            % (cls, max(tops.values() or [0]) / 100.0, txt))
         groups.append("<div class='group'><div class='bars'>%s</div>%s<div class='xlab'>%s</div></div>"
@@ -384,10 +396,10 @@ def chart(title, unit, series, mode, labels=None):
 def kpi_strip(pf_v, pf_note, dc_v, dc_note, ttft_v, ttft_label, mem_v, deltas=None):
     d = deltas or {}
     return "<div class='kpis'>%s</div>" % "".join([
-        kpi(ttft_label, fmt1(ttft_v), "ms", "", delta=d.get("ttft", "")),
+        kpi(ttft_label, fmt_int(ttft_v), "ms", "", delta=d.get("ttft", "")),
         kpi("Peak prefill", fmt_int(pf_v), "tok/s", pf_note, hero=True, delta=d.get("pf", "")),
-        kpi("Peak decode", fmt1(dc_v), "tok/s", dc_note, hero=True, decode=True, delta=d.get("dc", "")),
-        kpi("Peak memory", fmt1(mem_v), "GB", "", delta=d.get("mem", "")),
+        kpi("Peak decode", fmt_int(dc_v), "tok/s", dc_note, hero=True, decode=True, delta=d.get("dc", "")),
+        kpi("Peak memory", fmt_int(mem_v), "GB", "", delta=d.get("mem", "")),
     ])
 
 

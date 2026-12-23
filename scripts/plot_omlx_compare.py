@@ -42,10 +42,18 @@ def pct(vb, va):
     return (va - vb) / vb * 100.0
 
 
+def round_int(v):
+    """Nearest whole number, halves rounded away from zero (chart display only)."""
+    import math
+    return int(math.floor(abs(v) + 0.5)) * (-1 if v < 0 else 1)
+
+
 def pct_txt(p):
-    if abs(p) < 0.05:
-        return "0.0%"
-    return ("+" if p > 0 else "&minus;") + "%.1f%%" % abs(p)
+    # Charts show whole-number percentages; raw JSON and markdown keep exact decimals.
+    r = round_int(p)
+    if r == 0:
+        return "0%"
+    return ("+" if r > 0 else "&minus;") + "%d%%" % abs(r)
 
 
 def pill_cls(p):
@@ -55,23 +63,26 @@ def pill_cls(p):
 
 
 def fmtv(v):
-    return "{:,.1f}".format(v)
+    # Charts show whole-number values with thousands separators.
+    return "{:,}".format(round_int(v))
 
 
 EXTRA_CSS = """
 .stage { padding: 42px 56px 28px; }
 h1 { font-size: 50px; }
 .sub { margin-top: 10px; font-size: 22px; }
-.kpis { margin-top: 26px; height: 150px; gap: 20px; }
-.kpi.side { width: 330px; height: 118px; padding: 0 26px; }
-.kpi.hero { width: 420px; height: 150px; padding: 0 32px; }
+.kpis { margin-top: 26px; height: 150px; gap: 24px; }
+.kpi.side { width: 460px; height: 118px; padding: 0 28px; }
+.kpi.hero { width: 440px; height: 150px; padding: 0 32px; align-items: center; text-align: center; }
+.kpi.hero .v { justify-content: center; width: 100%; }
+.kpi.hero .k, .kpi.hero .n { text-align: center; width: 100%; }
 .kpi.hero .num { font-size: 72px; }
 .kpi.side .num { font-size: 42px; }
 .kpi .k { font-size: 15px; font-weight: 600; letter-spacing: 0.02em; color: rgba(255,255,255,0.66); }
 .kpi.hero .k { font-size: 17px; }
 .kpi .n { font-size: 15px; margin-top: 8px; }
 .kpi.side .n { font-size: 14px; }
-.kpi.side .num.range { font-size: 38px; letter-spacing: -0.03em; }
+.kpi.side .num.range { font-size: 38px; letter-spacing: -0.025em; white-space: nowrap; }
 .kpi.hero .range { font-size: 64px; }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; min-height: 0; }
 .chart { min-width: 0; }
