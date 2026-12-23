@@ -12,6 +12,7 @@ import csv
 import glob
 import json
 import os
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIZES = ["2k", "8k", "32k", "64k", "128k"]
@@ -25,6 +26,73 @@ CSV_COLUMNS = [
     "aggregate_output_tok_s", "per_stream_decode_tok_s", "wall_s", "execution", "draft_acceptance_rate",
     "output_tokens_per_cycle", "server_peak_gb", "smoke_score", "notes", "result_file",
 ]
+
+
+def is_concurrent_coding(res):
+    """Receipts from bench_concurrent_coding.py (1- and 4-stream coding tests).
+
+    They use their own schema: no 'meta' block, 'concurrency' is a list of stream
+    counts, and results are keyed '<sampling>/<prompt>/c<streams>'.
+    """
+    return res.get("script") == "bench_concurrent_coding.py" or (
+        "meta" not in res and isinstance(res.get("concurrency"), list) and "summary" in res)
+
+
+def concurrent_coding_base(res, path):
+    name = os.path.basename(path)
+    m = re.search(r"_([a-z0-9]+)-([0-9][0-9.]*)_", name)
+    runtime = m.group(1) if m else ""
+    rv = res.get("runtime_version") or (m.group(2) if m else "")
+    summ = res.get("summary") or {}
+    return {
+        "date_local": (res.get("started_at") or "")[:19].replace("T", " "),
+        "status": "ok" if summ and all((v or {}).get("runs_ok") for v in summ.values()) else "check",
+        "machine_id": name.split("_")[0],
+        "runtime": runtime,
+        "runtime_version": rv,
+        "model_name": res.get("model"),
+        "harness_version": res.get("script_version"),
+        "result_file": path,
+    }
+
+
+def concurrent_coding_cases(res):
+    """Yield (key, sampling, prompt, streams, summary, median wall_s)."""
+    for key, s in (res.get("summary") or {}).items():
+        parts = key.split("/")
+        if len(parts) != 3:
+            continue
+        sampling, prompt, c = parts
+        streams = int(c.lstrip("c")) if c.lstrip("c").isdigit() else None
+        runs = [r for r in ((res.get("results") or {}).get(key) or []) if r.get("status") == "ok"]
+        walls = sorted(r["wall_s"] for r in runs if isinstance(r.get("wall_s"), (int, float)))
+        wall = None
+        if walls:
+            n = len(walls)
+            wall = walls[n // 2] if n % 2 else (walls[n // 2 - 1] + walls[n // 2]) / 2.0
+        yield key, sampling, prompt, streams, s or {}, wall
+
+
+def concurrent_coding_rows(res, path):
+    b = concurrent_coding_base(res, path)
+    rows = []
+    for key, sampling, prompt, streams, s, wall in concurrent_coding_cases(res):
+        rows.append({**b,
+                     "test_case": "concurrent coding %s %s c%s" % (sampling, prompt, streams),
+                     "runs": s.get("runs_ok"),
+                     "output_tokens": s.get("median_total_output_tokens"),
+                     "client_ttft_ms": s.get("median_ttft_ms"),
+                     "decode_tok_s": s.get("median_aggregate_decode_tok_s"),
+                     "aggregate_output_tok_s": s.get("median_aggregate_output_tok_s"),
+                     "per_stream_decode_tok_s": s.get("median_per_stream_decode_tok_s"),
+                     "wall_s": round(wall, 3) if wall is not None else None,
+                     "execution": "single" if streams == 1 else "concurrent",
+                     "notes": "max_tokens=%s; medians of %s repeats" % (res.get("max_tokens"), res.get("repeats"))})
+    return rows
+
+
+def started_key(res):
+    return ((res.get("meta") or {}).get("started_local") or res.get("started_at") or "")
 
 
 def med(summary, key):
@@ -66,6 +134,8 @@ def base_row(res, path):
 
 
 def rows_for(res, path):
+    if is_concurrent_coding(res):
+        return concurrent_coding_rows(res, path)
     rows = []
     b = base_row(res, path)
     mem = res.get("memory") or {}
@@ -157,10 +227,10 @@ def leaderboard(results):
     out.append("| Date (local) | Status | Machine | Runtime | Model | Harness | Result file |")
     out.append("|---|---|---|---|---|---|---|")
     for path, res in results:
-        b = base_row(res, path)
+        b = concurrent_coding_base(res, path) if is_concurrent_coding(res) else base_row(res, path)
         out.append("| %s | %s | %s | %s %s | %s (%s) | %s | '%s' |" % (
             b["date_local"], b["status"], b["machine_id"], b["runtime"], b["runtime_version"],
-            b["model_name"], b["quant"], b["harness_version"], path))
+            b["model_name"], b.get("quant") or "-", b["harness_version"], path))
     out.append("")
     out.append("## Context scaling (uncached, medians)\n")
     out.append("| Machine | Runtime | Model | Context | Runs | Prompt tok | Prefill tok/s | TTFT ms | Decode tok/s | Decode min-max | Draft accept | Server mem peak GB |")
@@ -207,6 +277,8 @@ def leaderboard(results):
     out.append("| Machine | Runtime | Model | Streams | Wall s | Aggregate output tok/s | Per-stream decode tok/s | Median TTFT ms | Execution |")
     out.append("|---|---|---|---:|---:|---:|---:|---:|---|")
     for path, res in results:
+        if is_concurrent_coding(res):
+            continue
         b = base_row(res, path)
         for c, e in (res.get("concurrency") or {}).items():
             out.append("| %s | %s %s | %s | %d | %s | %s | %s | %s | %s |" % (
@@ -214,10 +286,26 @@ def leaderboard(results):
                 fmt(e.get("wall_s"), 2), fmt(e.get("aggregate_output_tok_s")),
                 fmt(e.get("mean_per_stream_decode_tok_s")), fmt(e.get("median_ttft_ms")), e.get("execution")))
     out.append("")
+    out.append("## Concurrent coding (1 and 4 streams, 1,024 output tokens per stream, medians)\n")
+    out.append("| Machine | Runtime | Model | Script | Sampling | Prompt | Streams | Runs | Aggregate output tok/s | Aggregate decode tok/s | Per-stream decode tok/s | Median TTFT ms |")
+    out.append("|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|")
+    for path, res in results:
+        if not is_concurrent_coding(res):
+            continue
+        b = concurrent_coding_base(res, path)
+        for key, sampling, prompt, streams, s_, wall in concurrent_coding_cases(res):
+            out.append("| %s | %s %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                b["machine_id"], b["runtime"], b["runtime_version"], b["model_name"], b["harness_version"],
+                sampling, prompt, streams, s_.get("runs_ok"), fmt(s_.get("median_aggregate_output_tok_s")),
+                fmt(s_.get("median_aggregate_decode_tok_s")), fmt(s_.get("median_per_stream_decode_tok_s")),
+                fmt(s_.get("median_ttft_ms"))))
+    out.append("")
     out.append("## Smoke tests (quality sanity checks)\n")
     out.append("| Machine | Runtime | Model | json_tool_call | needle_64k | multifile_diff |")
     out.append("|---|---|---|---|---|---|")
     for path, res in results:
+        if is_concurrent_coding(res):
+            continue
         b = base_row(res, path)
         st = res.get("smoke_tests") or {}
         out.append("| %s | %s %s | %s | %s | %s | %s |" % (
@@ -229,6 +317,8 @@ def leaderboard(results):
     out.append("| Machine | Runtime | Model | Server baseline GB | Server peak GB | Swapouts delta (pages) | Pages in compressor delta | System free % before / after |")
     out.append("|---|---|---|---:|---:|---:|---:|---|")
     for path, res in results:
+        if is_concurrent_coding(res):
+            continue
         b = base_row(res, path)
         mem = res.get("memory") or {}
         env = res.get("environment") or {}
@@ -261,14 +351,14 @@ def main():
     for f in files:
         with open(f) as fh:
             results.append((os.path.relpath(f, ROOT), json.load(fh)))
-    results.sort(key=lambda pr: (pr[1].get("meta", {}).get("started_local") or "", pr[0]))
+    results.sort(key=lambda pr: (started_key(pr[1]), pr[0]))
     os.makedirs(a.out, exist_ok=True)
     rows = []
     for path, res in results:
         rows.extend(rows_for(res, path))
     csv_path = os.path.join(a.out, "latest.csv")
     with open(csv_path, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
         w.writeheader()
         for r in rows:
             w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in CSV_COLUMNS})
