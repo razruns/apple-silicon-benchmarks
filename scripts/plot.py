@@ -27,6 +27,7 @@ import base64
 import html
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -56,7 +57,7 @@ def runtime_label(res):
     rv = env_of(res).get("runtime_version") or ""
     rt = (m.get("runtime") or "").strip()
     rv = rv.replace("Splash", "").strip() if isinstance(rv, str) else ""
-    name = rt.capitalize() if rt.islower() else rt
+    name = {"omlx": "oMLX", "mlx": "MLX", "vllm": "vLLM"}.get(rt.lower(), rt.capitalize() if rt.islower() else rt)
     return ("%s %s" % (name, rv)).strip()
 
 
@@ -151,6 +152,11 @@ def title_for(res):
         name = name[:cut].rstrip("-_ ") or name
     if not quant:
         return esc(name)
+    # Keep verbose parenthetical quant notes (e.g. mixed-precision breakdowns) concise on the 1-line title.
+    if len(quant) > 28 and "(" in quant:
+        base, rest = quant.split("(", 1)
+        m_g = re.search(r"\bg\d+\b", rest)
+        quant = base.strip() + ((" (%s)" % m_g.group(0)) if m_g else "")
     return "%s <span class='sep'>&middot;</span> %s" % (esc(name), esc(quant))
 
 
@@ -420,7 +426,9 @@ def page_single(res):
     peak_dc, dc_size = peaks(dc)
     fu64 = followup(res, "64k")
     fu = fu64 or followup(res, "32k")
-    ttft_label = "64K cached TTFT" if fu64 else "32K cached TTFT"
+    is_cached = (fu.get("cached_tokens") or 0) > 0
+    ctx_tag = "64K" if fu64 else "32K"
+    ttft_label = ("%s cached TTFT" if is_cached else "%s TTFT") % ctx_tag
     body = [
         HEAD_OPEN, BLOOMS, "<div class='stage'>",
         "<header><div><h1>%s</h1><div class='sub'><span>%s</span></div></div>%s</header>"
